@@ -1,0 +1,725 @@
+// ESP32-S3-CAM standalone safety monitor
+// Board: ESP32S3 Dev Module | PSRAM: OPI PSRAM | Flash: 16MB
+// Partition Scheme: 16M Flash (3MB APP/9.9MB FATFS) | USB CDC On Boot: Disabled
+// Libraries: esp32 by Espressif (3.x), ESP32Servo
+
+#include "esp_camera.h"
+#include "img_converters.h"
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <WebServer.h>
+#include <ESP32Servo.h>
+#include <string.h>
+#include <math.h>
+#include "esp_heap_caps.h"
+
+// ================== 0. Detection model ==================
+// 0 = no model (test mode with /test?state=1)
+// 1 = Edge Impulse model (FOMO)
+#define USE_EDGE_IMPULSE 1
+#if USE_EDGE_IMPULSE
+  #include <helmet_vest_inferencing.h>            // replace with your library header name
+  #include "edge-impulse-sdk/dsp/image/image.hpp"
+#endif
+
+// ---- DEBUG: set to 0 when the crash is solved ----
+#define DEBUG_HEAP 0
+#if DEBUG_HEAP
+  #define HEAP_CHECK(tag) do { \
+    if (!heap_caps_check_integrity_all(true)) { \
+      Serial.printf("[HEAP CORRUPT] detected after: %s\n", tag); \
+      while (true) delay(1000); \
+    } } while (0)
+#else
+  #define HEAP_CHECK(tag) do {} while (0)
+#endif
+
+// ---- BISECT SWITCHES ----
+#define EI_STAGE 3          // 3 = full inference
+#define ENABLE_STREAM 1
+#define STEP(msg) do { if (dbg) Serial.println(msg); } while (0)
+
+#define MIN_CONFIDENCE 0.50f
+#define MAX_BOXES      5
+
+const char* VIOLATION_LABELS[] = {"NO-Hardhat", "NO-Safety Vest"};
+const int VIOLATION_COUNT = sizeof(VIOLATION_LABELS) / sizeof(VIOLATION_LABELS[0]);
+
+// ================== 1. WiFi + Telegram ==================
+const char* ssid     = "WEB2016B";        // router (2.4GHz)
+const char* password = "aa02d3c7";
+const char* AP_SSID  = "SafetyCam";               // ESP's own hotspot (always on)
+const char* AP_PASS  = "12345678";
+String BOTtoken = "9034845361:AAEZMUD-m5VYqQKfastkdjJcSXqQYwaCYSc";
+String CHAT_ID  = "-1005954516022";
+
+// ================== 2. Pins ==================
+#define PAN_SERVO_PIN    47
+#define TILT_SERVO_PIN   14
+#define RELAY_SIREN_PIN  38
+#define RELAY_LED_PIN    39
+#define RELAY_ON         HIGH     // change to LOW if relay is active-low
+#define RELAY_OFF        LOW
+
+#define PWDN_GPIO_NUM   -1
+#define RESET_GPIO_NUM  -1
+#define XCLK_GPIO_NUM   15
+#define SIOD_GPIO_NUM   4
+#define SIOC_GPIO_NUM   5
+#define Y9_GPIO_NUM     16
+#define Y8_GPIO_NUM     17
+#define Y7_GPIO_NUM     18
+#define Y6_GPIO_NUM     12
+#define Y5_GPIO_NUM     10
+#define Y4_GPIO_NUM     8
+#define Y3_GPIO_NUM     9
+#define Y2_GPIO_NUM     11
+#define VSYNC_GPIO_NUM  6
+#define HREF_GPIO_NUM   7
+#define PCLK_GPIO_NUM   13
+
+// ================== 3. Tracking ==================
+#define PAN_DIR         1        // flip to -1 if camera turns away from target
+#define TILT_DIR       -1        // flip to 1 if tilt goes the wrong way
+#define TRACK_GAIN_DEG 40.0f
+#define DEAD_ZONE      0.08f
+#define VIOLATION_SECONDS 30    // continuous violation time before each photo
+#define PHOTO_RETRY_MS 10000UL  // wait before retrying a failed photo
+#define CONFIRM_HITS   3        // consecutive frames to start an alarm
+#define CLEAR_MISSES   20       // consecutive frames to end an alarm
+
+#define DET_W 320
+#define DET_H 240
+#define RGB_MAX_W 640
+#define RGB_MAX_H 480
+#define MODEL_CAP (RGB_MAX_W * RGB_MAX_H * 3)
+#define GUARD 1024
+#define JPG_CAP (120 * 1024)
+
+// ================== 4. Types ==================
+struct Target {
+  bool  found;
+  float cx, cy;     // normalized 0..1
+};
+
+struct Box {
+  char  label[24];
+  float conf, x, y, w, h;   // normalized 0..1
+};
+
+// ================== 5. Globals ==================
+Servo panServo, tiltServo;
+int panAngle = 90, tiltAngle = 90;
+
+WebServer server(80);
+WebServer streamServer(81);
+SemaphoreHandle_t frameMutex;
+
+uint8_t *latestJpg = nullptr;
+size_t   latestLen = 0;
+uint32_t frameCounter = 0;
+uint16_t latestW = 0, latestH = 0;
+uint8_t *inferJpg = nullptr;
+uint8_t *photoJpg = nullptr;         // private copy for Telegram
+
+volatile uint32_t perfCamFrames  = 0;
+volatile uint32_t perfInferCount = 0;
+volatile uint32_t perfInferUs    = 0;
+
+uint8_t *rgbBuf   = nullptr;
+uint8_t *modelBuf = nullptr;
+
+Box boxes[MAX_BOXES];
+volatile int boxCount = 0;
+
+volatile bool isViolating = false;
+volatile bool manualViolation = false;
+volatile bool targetSeen = false;
+volatile unsigned long violationStart = 0;   // reset after every photo sent
+volatile unsigned long lastPhotoTry = 0;
+volatile bool photoSent = false;
+volatile bool photoRequested = false;
+volatile bool photoBusy = false;
+int hitCount = 0, missCount = 0;
+
+// ================== 6. Relay / alarm ==================
+void setAlarm(bool on) {
+  digitalWrite(RELAY_SIREN_PIN, on ? RELAY_ON : RELAY_OFF);
+  digitalWrite(RELAY_LED_PIN,   on ? RELAY_ON : RELAY_OFF);
+}
+
+// ================== 7. Telegram ==================
+// Runs ONLY inside telegramTask, never inside the AI task.
+bool sendPhotoToTelegram() {
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("[TELEGRAM] skipped: router not connected");
+    return false;
+  }
+  if (!photoJpg) photoJpg = (uint8_t *)ps_malloc(JPG_CAP);
+  if (!photoJpg) { Serial.println("[TELEGRAM] no memory for photo"); return false; }
+
+  size_t len = 0;
+  if (xSemaphoreTake(frameMutex, 200) == pdTRUE) {
+    len = latestLen;
+    if (len > 0 && len <= JPG_CAP) memcpy(photoJpg, latestJpg, len);
+    else len = 0;
+    xSemaphoreGive(frameMutex);
+  }
+  if (!len) { Serial.println("[TELEGRAM] no frame to send"); return false; }
+
+  Serial.printf("[TELEGRAM] sending %u bytes, largest internal block %u\n",
+                (unsigned)len,
+                (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+
+  WiFiClientSecure client;
+  client.setInsecure();
+  client.setTimeout(10);
+  if (!client.connect("api.telegram.org", 443)) {
+    Serial.println("[TELEGRAM] connection failed (TLS/DNS/internet)");
+    return false;
+  }
+
+  const String boundary = "BoundaryStr";
+  String head = "--" + boundary + "\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n" + CHAT_ID +
+                "\r\n--" + boundary + "\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"violation.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n";
+  String tail = "\r\n--" + boundary + "--\r\n";
+  size_t total = len + head.length() + tail.length();
+
+  client.print("POST /bot" + BOTtoken + "/sendPhoto HTTP/1.1\r\n");
+  client.print("Host: api.telegram.org\r\n");
+  client.print("Content-Type: multipart/form-data; boundary=" + boundary + "\r\n");
+  client.print("Content-Length: " + String(total) + "\r\n");
+  client.print("Connection: close\r\n\r\n");
+  client.print(head);
+  for (size_t n = 0; n < len; n += 1024) {
+    size_t chunk = (n + 1024 < len) ? 1024 : (len - n);
+    client.write(photoJpg + n, chunk);
+  }
+  client.print(tail);
+
+  String statusLine = client.readStringUntil('\n');
+  String body = "";
+  unsigned long t0 = millis();
+  while (millis() - t0 < 8000 && client.connected()) {
+    while (client.available()) body += (char)client.read();
+    if (body.indexOf("}") >= 0) break;
+    delay(20);
+  }
+  client.stop();
+
+  bool ok = body.indexOf("\"ok\":true") >= 0;
+  Serial.printf("[TELEGRAM] %s | %s\n", statusLine.c_str(),
+                ok ? "photo sent" : body.substring(0, 120).c_str());
+  return ok;
+}
+
+// ================== 8. Detection ==================
+bool isViolationLabel(const char *label) {
+  for (int i = 0; i < VIOLATION_COUNT; i++) {
+    if (strcasecmp(label, VIOLATION_LABELS[i]) == 0) return true;
+  }
+  return false;
+}
+
+#if USE_EDGE_IMPULSE
+static int eiGetData(size_t offset, size_t length, float *out) {
+  size_t px = offset * 3;
+  for (size_t i = 0; i < length; i++, px += 3) {
+    // fmt2rgb888 outputs BGR, so swap to RGB for the model
+    out[i] = (modelBuf[px + 2] << 16) + (modelBuf[px + 1] << 8) + modelBuf[px];
+  }
+  return 0;
+}
+
+static void guardFill(uint8_t *p) { memset(p, 0xA5, GUARD); }
+static int  guardCheck(const uint8_t *p) {
+  for (int i = 0; i < GUARD; i++) if (p[i] != 0xA5) return i;
+  return -1;
+}
+#define GUARD_CHECK(tag, p) do { int b_ = guardCheck(p); if (b_ >= 0) { \
+    Serial.printf("[OVERFLOW] after %s: buffer %s written past its end (first bad byte +%d)\n", tag, #p, b_); \
+    while (true) delay(1000); } } while (0)
+#endif
+
+Target detectViolation(camera_fb_t *fb) {
+  Target t = {false, 0.5f, 0.5f};
+  int n = 0;
+
+#if USE_EDGE_IMPULSE
+  static uint32_t nextTryMs = 0;
+  if ((int32_t)(millis() - nextTryMs) < 0) return t;
+
+  static int dbgFrames = 0;
+  const bool dbg = (dbgFrames++ < 5);
+  static bool printedDims = false;
+  if (!printedDims) {
+    printedDims = true;
+    Serial.printf("[CAM] frame %ux%u len=%u | EI input %dx%d\n",
+                  (unsigned)fb->width, (unsigned)fb->height, (unsigned)fb->len,
+                  (int)EI_CLASSIFIER_INPUT_WIDTH, (int)EI_CLASSIFIER_INPUT_HEIGHT);
+  }
+  if (fb->width > RGB_MAX_W || fb->height > RGB_MAX_H) {
+    Serial.printf("[ERROR] frame %ux%u too big for rgbBuf\n", (unsigned)fb->width, (unsigned)fb->height);
+    return t;
+  }
+
+  const size_t rgbUsed = (size_t)fb->width * fb->height * 3;
+  guardFill(rgbBuf + rgbUsed);
+  guardFill(modelBuf + MODEL_CAP);
+
+  STEP("[STEP] 1 heap check");
+  HEAP_CHECK("before decode");
+  STEP("[STEP] 2 decoding jpeg");
+  if (!fmt2rgb888(fb->buf, fb->len, PIXFORMAT_JPEG, rgbBuf)) return t;
+  STEP("[STEP] 3 decode done");
+  GUARD_CHECK("fmt2rgb888", rgbBuf + rgbUsed);
+  HEAP_CHECK("fmt2rgb888");
+
+  STEP("[STEP] 4 crop/resize");
+  ei::image::processing::crop_and_interpolate_rgb888(
+      rgbBuf, fb->width, fb->height,
+      modelBuf, EI_CLASSIFIER_INPUT_WIDTH, EI_CLASSIFIER_INPUT_HEIGHT);
+  GUARD_CHECK("crop_and_interpolate (rgbBuf)",   rgbBuf + rgbUsed);
+  GUARD_CHECK("crop_and_interpolate (modelBuf)", modelBuf + MODEL_CAP);
+  HEAP_CHECK("crop_and_interpolate");
+  STEP("[STEP] 5 crop done");
+
+  ei::signal_t signal;
+  signal.total_length = EI_CLASSIFIER_INPUT_WIDTH * EI_CLASSIFIER_INPUT_HEIGHT;
+  signal.get_data = &eiGetData;
+
+  static ei_impulse_result_t result;
+  memset(&result, 0, sizeof(result));
+  STEP("[STEP] 6 run_classifier");
+  EI_IMPULSE_ERROR ei_err = run_classifier(&signal, &result, false);
+  STEP("[STEP] 7 classifier done");
+  GUARD_CHECK("run_classifier (rgbBuf)",   rgbBuf + rgbUsed);
+  GUARD_CHECK("run_classifier (modelBuf)", modelBuf + MODEL_CAP);
+  HEAP_CHECK("run_classifier");
+  if (ei_err != EI_IMPULSE_OK) {
+    nextTryMs = millis() + 5000;
+    Serial.printf("\n[EI] run_classifier error %d | largest free block: internal %u, PSRAM %u | retry in 5s\n",
+                  (int)ei_err,
+                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
+    return t;
+  }
+
+  float best = 0;
+  for (size_t i = 0; i < result.bounding_boxes_count; i++) {
+    auto &bb = result.bounding_boxes[i];
+    if (bb.value < MIN_CONFIDENCE) continue;
+
+    if (n < MAX_BOXES) {
+      strncpy(boxes[n].label, bb.label, sizeof(boxes[n].label) - 1);
+      boxes[n].label[sizeof(boxes[n].label) - 1] = 0;
+      boxes[n].conf = bb.value;
+      boxes[n].x = (float)bb.x / EI_CLASSIFIER_INPUT_WIDTH;
+      boxes[n].y = (float)bb.y / EI_CLASSIFIER_INPUT_HEIGHT;
+      boxes[n].w = (float)bb.width / EI_CLASSIFIER_INPUT_WIDTH;
+      boxes[n].h = (float)bb.height / EI_CLASSIFIER_INPUT_HEIGHT;
+      n++;
+    }
+
+    if (!isViolationLabel(bb.label)) continue;
+    if (bb.value > best) {
+      best = bb.value;
+      t.found = true;
+      t.cx = (bb.x + bb.width / 2.0f) / EI_CLASSIFIER_INPUT_WIDTH;
+      t.cy = (bb.y + bb.height / 2.0f) / EI_CLASSIFIER_INPUT_HEIGHT;
+    }
+  }
+#endif
+
+  boxCount = n;
+  return t;
+}
+
+void trackTarget(const Target &t) {
+  float ex = t.cx - 0.5f;
+  float ey = t.cy - 0.5f;
+
+  if (fabsf(ex) > DEAD_ZONE) {
+    panAngle = constrain(panAngle + (int)(PAN_DIR * ex * TRACK_GAIN_DEG), 0, 180);
+    panServo.write(panAngle);
+  }
+  if (fabsf(ey) > DEAD_ZONE) {
+    tiltAngle = constrain(tiltAngle + (int)(TILT_DIR * ey * TRACK_GAIN_DEG), 40, 140);
+    tiltServo.write(tiltAngle);
+  }
+}
+
+// ================== 9. Tasks ==================
+// Grabs frames as fast as the sensor delivers them. Never waits for the AI or Telegram.
+void cameraTask(void *) {
+  for (;;) {
+    camera_fb_t *fb = esp_camera_fb_get();
+    if (!fb) { vTaskDelay(20); continue; }
+
+    if (fb->len <= JPG_CAP && xSemaphoreTake(frameMutex, 50) == pdTRUE) {
+      memcpy(latestJpg, fb->buf, fb->len);
+      latestLen = fb->len;
+      latestW   = fb->width;
+      latestH   = fb->height;
+      frameCounter++;
+      xSemaphoreGive(frameMutex);
+    }
+    esp_camera_fb_return(fb);
+    perfCamFrames = perfCamFrames + 1;
+    vTaskDelay(1);
+  }
+}
+
+// Runs the AI model on the newest frame. Only requests photos, never sends them.
+void inferTask(void *) {
+  uint32_t lastInfer = 0;
+  for (;;) {
+    size_t   len = 0;
+    uint16_t w = 0, h = 0;
+    if (xSemaphoreTake(frameMutex, 50) == pdTRUE) {
+      if (frameCounter != lastInfer && latestLen > 0) {
+        len = latestLen; w = latestW; h = latestH;
+        memcpy(inferJpg, latestJpg, len);
+        lastInfer = frameCounter;
+      }
+      xSemaphoreGive(frameMutex);
+    }
+    if (!len) { vTaskDelay(2); continue; }
+
+    camera_fb_t fb = {};
+    fb.buf = inferJpg; fb.len = len; fb.width = w; fb.height = h;
+    fb.format = PIXFORMAT_JPEG;
+
+    int64_t t0 = esp_timer_get_time();
+    Target t = detectViolation(&fb);
+    perfInferUs    = perfInferUs + (uint32_t)(esp_timer_get_time() - t0);
+    perfInferCount = perfInferCount + 1;
+
+    if (manualViolation) t.found = true;
+    targetSeen = t.found;
+
+    if (t.found) { hitCount++; missCount = 0; }
+    else         { missCount++; hitCount = 0; }
+
+    if (!isViolating && hitCount >= CONFIRM_HITS) {
+      isViolating = true;
+      violationStart = millis();
+      photoSent = false;
+      Serial.println("[ALERT] violation started");
+    }
+    if (isViolating && missCount >= CLEAR_MISSES && !manualViolation) {
+      isViolating = false;
+      Serial.println("[INFO] violation cleared");
+    }
+
+    if (isViolating) {
+      setAlarm(true);
+      if (t.found && !manualViolation) trackTarget(t);
+
+      // request a photo after VIOLATION_SECONDS of continuous violation.
+      // violationStart is reset by telegramTask after each sent photo.
+      if (!photoBusy && !photoRequested &&
+          millis() - violationStart >= VIOLATION_SECONDS * 1000UL &&
+          millis() - lastPhotoTry > PHOTO_RETRY_MS) {
+        lastPhotoTry = millis();
+        photoRequested = true;
+        Serial.println("[ALERT] photo requested");
+      }
+    } else {
+      setAlarm(false);
+    }
+
+    vTaskDelay(1);
+  }
+}
+
+// Sends Telegram photos in its own task so the camera and AI never stall.
+void telegramTask(void *) {
+  for (;;) {
+    if (photoRequested) {
+      photoRequested = false;
+      photoBusy = true;
+      if (sendPhotoToTelegram()) {
+        photoSent = true;
+        violationStart = millis();   // restart the 30s timer after each sent photo
+        Serial.println("[ALERT] timer reset, next photo after 30s of violation");
+      }
+      photoBusy = false;
+    }
+    vTaskDelay(pdMS_TO_TICKS(200));
+  }
+}
+
+// ================== 10. Web handlers ==================
+const char INDEX_HTML[] PROGMEM = R"rawliteral(
+<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>sentinel eye</title>
+<style>
+body{font-family:sans-serif;text-align:center;background:#111;color:#eee;margin:0}
+#w{position:relative;display:inline-block;width:100%;max-width:640px}
+#w img,#w canvas{width:100%;display:block}
+#w canvas{position:absolute;left:0;top:0}
+#s{font-size:22px;margin:10px;font-weight:bold}
+.bad{color:#ff5252}.ok{color:#4caf50}
+#n{font-size:13px;color:#999}
+</style></head>
+<body>
+<h2>Safety Cam</h2>
+<div id="w"><img id="v"><canvas id="c"></canvas></div>
+<div id="s">...</div>
+<div id="n"></div>
+<script>
+const c=document.getElementById('c'),v=document.getElementById('v'),x=c.getContext('2d');
+v.src='http://'+location.hostname+':81/stream';
+function tick(){
+  fetch('/status').then(r=>r.json()).then(j=>{
+    c.width=v.clientWidth; c.height=v.clientHeight;
+    x.clearRect(0,0,c.width,c.height);
+    x.lineWidth=2; x.font='14px sans-serif';
+    j.boxes.forEach(b=>{
+      const bad=/^no/i.test(b.l);
+      x.strokeStyle=x.fillStyle=bad?'#ff5252':'#4caf50';
+      x.strokeRect(b.x*c.width,b.y*c.height,b.w*c.width,b.h*c.height);
+      x.fillText(b.l+' '+Math.round(b.c*100)+'%',b.x*c.width+2,b.y*c.height-4);
+    });
+    const s=document.getElementById('s');
+    s.className=j.violation?'bad':'ok';
+    s.innerText=j.violation?('VIOLATION '+j.seconds+'s'):'OK';
+    document.getElementById('n').innerText=j.online?'Internet: online (Telegram active)':'Local mode (no internet)';
+  }).catch(()=>{}).finally(()=>setTimeout(tick,500));
+}
+tick();
+</script>
+</body></html>
+)rawliteral";
+
+void handleRoot() {
+  server.send_P(200, "text/html", INDEX_HTML);
+}
+
+void handleStream() {
+  WiFiClient client = streamServer.client();
+  client.setNoDelay(true);
+  client.print("HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\n\r\n");
+
+  uint8_t *buf = (uint8_t *)ps_malloc(JPG_CAP);
+  if (!buf) return;
+
+  uint32_t lastFrame = 0;
+  while (client.connected()) {
+    size_t len = 0;
+    if (xSemaphoreTake(frameMutex, 100) == pdTRUE) {
+      if (frameCounter != lastFrame && latestLen > 0) {
+        len = latestLen;
+        memcpy(buf, latestJpg, len);
+        lastFrame = frameCounter;
+      }
+      xSemaphoreGive(frameMutex);
+    }
+    if (len) {
+      client.printf("--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %u\r\n\r\n", (unsigned)len);
+      client.write(buf, len);
+      client.print("\r\n");
+    }
+    vTaskDelay(pdMS_TO_TICKS(2));
+  }
+  free(buf);
+}
+
+void handleCapture() {
+  uint8_t *buf = (uint8_t *)ps_malloc(JPG_CAP);
+  size_t len = 0;
+  if (buf && xSemaphoreTake(frameMutex, 200) == pdTRUE) {
+    len = latestLen;
+    memcpy(buf, latestJpg, len);
+    xSemaphoreGive(frameMutex);
+  }
+  if (len) server.send_P(200, "image/jpeg", (const char *)buf, len);
+  else     server.send(503, "text/plain", "no frame");
+  if (buf) free(buf);
+}
+
+void handleStatus() {
+  unsigned long secs = isViolating ? (millis() - violationStart) / 1000UL : 0;
+  String j = "{\"violation\":" + String(isViolating ? "true" : "false") +
+             ",\"seen\":" + String(targetSeen ? "true" : "false") +
+             ",\"online\":" + String(WiFi.status() == WL_CONNECTED ? "true" : "false") +
+             ",\"seconds\":" + String(secs) +
+             ",\"pan\":" + String(panAngle) +
+             ",\"tilt\":" + String(tiltAngle) +
+             ",\"boxes\":[";
+  int n = boxCount;
+  for (int i = 0; i < n; i++) {
+    if (i) j += ",";
+    j += "{\"l\":\"" + String(boxes[i].label) +
+         "\",\"c\":" + String(boxes[i].conf, 2) +
+         ",\"x\":" + String(boxes[i].x, 3) +
+         ",\"y\":" + String(boxes[i].y, 3) +
+         ",\"w\":" + String(boxes[i].w, 3) +
+         ",\"h\":" + String(boxes[i].h, 3) + "}";
+  }
+  j += "]}";
+  server.send(200, "application/json", j);
+}
+
+void handleTest() {
+  manualViolation = (server.arg("state") == "1");
+  if (!manualViolation) isViolating = false;
+  else if (!isViolating) { isViolating = true; violationStart = millis(); photoSent = false; }
+  server.send(200, "text/plain", manualViolation ? "test violation ON" : "test violation OFF");
+}
+
+void handleServo() {
+  if (server.hasArg("pan")) {
+    panAngle = constrain(server.arg("pan").toInt(), 0, 180);
+    panServo.write(panAngle);
+  }
+  if (server.hasArg("tilt")) {
+    tiltAngle = constrain(server.arg("tilt").toInt(), 40, 140);
+    tiltServo.write(tiltAngle);
+  }
+  server.send(200, "text/plain", "OK");
+}
+
+void streamTask(void *) {
+  for (;;) {
+    streamServer.handleClient();
+    vTaskDelay(2);
+  }
+}
+
+// ================== 11. Setup / loop ==================
+void setup() {
+  Serial.begin(115200);
+  delay(300);
+  Serial.printf("PSRAM: %s, size: %u\n", psramFound() ? "FOUND" : "NOT FOUND", ESP.getPsramSize());
+
+  pinMode(RELAY_SIREN_PIN, OUTPUT);
+  pinMode(RELAY_LED_PIN, OUTPUT);
+  setAlarm(false);
+
+  frameMutex = xSemaphoreCreateMutex();
+  latestJpg  = (uint8_t *)ps_malloc(JPG_CAP);
+  inferJpg   = (uint8_t *)ps_malloc(JPG_CAP);
+  photoJpg   = (uint8_t *)ps_malloc(JPG_CAP);
+  rgbBuf     = (uint8_t *)ps_malloc(RGB_MAX_W * RGB_MAX_H * 3 + GUARD);
+#if USE_EDGE_IMPULSE
+  modelBuf   = (uint8_t *)ps_malloc(MODEL_CAP + GUARD);
+#endif
+  if (!frameMutex || !latestJpg || !inferJpg || !photoJpg || !rgbBuf) {
+    Serial.println("[ERROR] out of PSRAM");
+    while (true) delay(1000);
+  }
+#if USE_EDGE_IMPULSE
+  if (!modelBuf) {
+    Serial.println("[ERROR] modelBuf alloc failed");
+    while (true) delay(1000);
+  }
+#endif
+
+  camera_config_t config;
+  config.ledc_channel = LEDC_CHANNEL_0;
+  config.ledc_timer   = LEDC_TIMER_0;
+  config.pin_d0 = Y2_GPIO_NUM;  config.pin_d1 = Y3_GPIO_NUM;
+  config.pin_d2 = Y4_GPIO_NUM;  config.pin_d3 = Y5_GPIO_NUM;
+  config.pin_d4 = Y6_GPIO_NUM;  config.pin_d5 = Y7_GPIO_NUM;
+  config.pin_d6 = Y8_GPIO_NUM;  config.pin_d7 = Y9_GPIO_NUM;
+  config.pin_xclk  = XCLK_GPIO_NUM;
+  config.pin_pclk  = PCLK_GPIO_NUM;
+  config.pin_vsync = VSYNC_GPIO_NUM;
+  config.pin_href  = HREF_GPIO_NUM;
+  config.pin_sccb_sda = SIOD_GPIO_NUM;
+  config.pin_sccb_scl = SIOC_GPIO_NUM;
+  config.pin_pwdn  = PWDN_GPIO_NUM;
+  config.pin_reset = RESET_GPIO_NUM;
+  config.xclk_freq_hz = 20000000;
+  config.pixel_format = PIXFORMAT_JPEG;
+  config.frame_size   = FRAMESIZE_QVGA;
+  config.jpeg_quality = 8;          // unchanged: keeps image quality
+  config.fb_count     = 2;          // unchanged: keeps frame rate
+  config.fb_location  = CAMERA_FB_IN_PSRAM;
+  config.grab_mode    = CAMERA_GRAB_LATEST;
+
+  if (esp_camera_init(&config) != ESP_OK) {
+    Serial.println("[ERROR] camera init failed");
+    while (true) delay(1000);
+  }
+
+  ESP32PWM::allocateTimer(2);
+  ESP32PWM::allocateTimer(3);
+  panServo.setPeriodHertz(50);
+  tiltServo.setPeriodHertz(50);
+  panServo.attach(PAN_SERVO_PIN, 500, 2400);
+  tiltServo.attach(TILT_SERVO_PIN, 500, 2400);
+  panServo.write(panAngle);
+  tiltServo.write(tiltAngle);
+
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.setSleep(false);
+  WiFi.softAP(AP_SSID, AP_PASS);
+  Serial.print("Hotspot: ");
+  Serial.print(AP_SSID);
+  Serial.print("  ->  http://");
+  Serial.println(WiFi.softAPIP());
+
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(ssid, password);
+  Serial.print("Connecting to router (max 10s)");
+  unsigned long t0 = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - t0 < 10000) {
+    delay(500);
+    Serial.print(".");
+  }
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.print("\nRouter IP: ");
+    Serial.println(WiFi.localIP());
+  } else {
+    Serial.println("\nNo router: local mode (Telegram waits until online)");
+  }
+
+  server.on("/", handleRoot);
+  server.on("/capture", handleCapture);
+  server.on("/status", handleStatus);
+  server.on("/test", handleTest);
+  server.on("/servo", handleServo);
+  server.begin();
+
+#if ENABLE_STREAM
+  streamServer.on("/stream", handleStream);
+  streamServer.begin();
+#endif
+
+  Serial.printf("Free heap: %u, internal: %u, PSRAM: %u\n",
+                (unsigned)ESP.getFreeHeap(),
+                (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                (unsigned)ESP.getFreePsram());
+
+  // camera task: light + higher priority so frames are grabbed on time
+  xTaskCreatePinnedToCore(cameraTask,   "cam",    6144,  nullptr, 2, nullptr, 1);
+  // AI task: heavy (JPEG decode + model) -> needs the big stack
+  xTaskCreatePinnedToCore(inferTask,    "infer",  32768, nullptr, 1, nullptr, 1);
+  // Telegram task: TLS + upload, isolated from the AI and camera
+  xTaskCreatePinnedToCore(telegramTask, "tg",     16384, nullptr, 1, nullptr, 0);
+#if ENABLE_STREAM
+  xTaskCreatePinnedToCore(streamTask,   "stream", 8192,  nullptr, 1, nullptr, 0);
+#endif
+}
+
+void loop() {
+  server.handleClient();
+
+  static uint32_t lastPerf = 0;
+  uint32_t now = millis();
+  if (now - lastPerf >= 2000) {
+    if (lastPerf) {
+      uint32_t dt = now - lastPerf;
+      uint32_t cam = perfCamFrames, inf = perfInferCount, us = perfInferUs;
+      Serial.printf("[PERF] camera %.1f fps | AI %.1f fps (%.0f ms per detection)\n",
+                    cam * 1000.0f / dt, inf * 1000.0f / dt,
+                    inf ? us / 1000.0f / inf : 0.0f);
+    }
+    perfCamFrames = 0; perfInferCount = 0; perfInferUs = 0;
+    lastPerf = now;
+  }
+  delay(2);
+}
